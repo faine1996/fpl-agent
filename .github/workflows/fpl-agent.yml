@@ -1,0 +1,61 @@
+name: FPL Agent
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Ignore 5h deadline window and handled-GW check"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Force dry-run mode (never POST to FPL)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: fpl-agent
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      PYTHONPATH: src
+      FPL_TEAM_ID: ${{ secrets.FPL_TEAM_ID }}
+      FPL_REFRESH_TOKEN: ${{ secrets.FPL_REFRESH_TOKEN }}
+      FPL_OIDC_TOKEN_URL: ${{ secrets.FPL_OIDC_TOKEN_URL || 'https://account.premierleague.com/as/token' }}
+      FPL_OIDC_CLIENT_ID: ${{ secrets.FPL_OIDC_CLIENT_ID || '1f243d70-a140-4035-8c41-341f5af5aa12' }}
+      FPL_ACCESS_TOKEN: ${{ secrets.FPL_ACCESS_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GH_ADMIN_TOKEN: ${{ secrets.GH_ADMIN_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      FPL_LAST_HANDLED_GW: ${{ vars.FPL_LAST_HANDLED_GW || '0' }}
+      FPL_DEADLINE_WINDOW_HOURS: "5.0"
+      FPL_MAX_HITS: "0"
+      FPL_DRY_RUN: ${{ vars.FPL_DRY_RUN || 'true' }}
+      TELEGRAM_POLL_MINUTES: "60"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run FPL agent
+        run: |
+          ARGS=""
+          if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          python -m fpl_agent run $ARGS
