@@ -22,8 +22,9 @@ class TelegramClient:
         self.base = f"https://api.telegram.org/bot{config.telegram_bot_token}"
         self.timeout_s = config.request_timeout_s
 
-        def _call(self, method: str, payload: dict[str, Any], *, timeout: int | None = None) -> dict[str, Any]:
+    def _call(self, method: str, payload: dict[str, Any], *, timeout: int | None = None) -> dict[str, Any]:
         last_exc: Exception | None = None
+        resp: requests.Response | None = None
         for attempt in range(3):
             try:
                 resp = requests.post(
@@ -37,7 +38,7 @@ class TelegramClient:
                 if attempt == 2:
                     raise
                 time.sleep(2 ** attempt)
-        else:
+        if resp is None:
             raise TelegramError(f"Telegram {method} failed: {last_exc}")
 
         data = resp.json()
