@@ -78,9 +78,29 @@ class TelegramClient:
             {"callback_query_id": callback_query_id, "text": text, "show_alert": show_alert},
         )
 
-    def flush_updates(self) -> int:
-        results = self._call("getUpdates", {"timeout": 0, "allowed_updates": ["callback_query"]}).get("result", [])
-        return max((u["update_id"] for u in results), default=-1) + 1
+    def fetch_pending_messages(self) -> tuple[list[str], int]:
+        results = self._call(
+            "getUpdates",
+            {"timeout": 0, "limit": 100, "allowed_updates": ["message", "callback_query"]},
+        ).get("result", [])
+        messages: list[str] = []
+        next_offset = 0
+        for upd in results:
+            next_offset = max(next_offset, int(upd["update_id"]) + 1)
+            msg = upd.get("message")
+            if not msg:
+                continue
+            sender = str(msg.get("chat", {}).get("id", ""))
+            if sender == self.chat_id and isinstance(msg.get("text"), str):
+                messages.append(msg["text"])
+        return messages, next_offset
+
+    def ack_updates(self, next_offset: int) -> None:
+        if next_offset > 0:
+            self._call(
+                "getUpdates",
+                {"offset": next_offset, "timeout": 0, "allowed_updates": ["message", "callback_query"]},
+            )
 
     def poll_updates(self, offset: int, wait_s: int = 25) -> list[dict[str, Any]]:
         data = self._call(
@@ -99,15 +119,25 @@ def render_proposal(
     plan: ResolvedPlan,
     *,
     dry_run: bool,
-) -> tuple[str, dict[str, Any]]:
-    mode_badge = " [DRY RUN]" if dry_run else ""
+    preview_only: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    if preview_only:
+        mode_badge = " [PREVIEW]"
+    elif dry_run:
+        mode_badge = " [DRY RUN]"
+    else:
+        mode_badge = ""
+
     lines = [
         f"<b>FPL Agent — GW{proposal.event_id}{html.escape(mode_badge)}</b>",
         f"Free transfers: <b>{proposal.free_transfers}</b> | Bank: <b>£{proposal.bank_tenths / 10:.1f}m</b>",
-        "",
     ]
+    if plan.chip:
+        lines.append(f"Chip: <b>{html.escape(plan.chip)}</b>")
+    lines.append("")
+
     if proposal.transfers:
-        lines.append("<b>Proposed Transfers:</b>")
+        lines.append(f"<b>Proposed Transfers ({len(proposal.transfers)}):</b>")
         for idx, mv in enumerate(proposal.transfers):
             mark = "✅" if state["transfers"][idx] else "❌"
             p_out, p_in = elements_by_id[mv.element_out], elements_by_id[mv.element_in]
@@ -142,6 +172,10 @@ def render_proposal(
     for note in list(proposal.notes) + list(plan.notes):
         lines.append(f"\nℹ️ {html.escape(note)}")
 
+    text = "\n".join(lines)
+    if preview_only:
+        return text, None
+
     keyboard: list[list[dict[str, str]]] = [
         [
             {
@@ -170,7 +204,7 @@ def render_proposal(
             {"text": "🛑 Skip GW", "callback_data": "tg:skip"},
         ]
     )
-    return "\n".join(lines), {"inline_keyboard": keyboard}
+    return text, {"inline_keyboard": keyboard}
 
 
 def run_approval_loop(
@@ -180,6 +214,8 @@ def run_approval_loop(
     my_team: dict[str, Any],
     elements_by_id: dict[int, dict[str, Any]],
     teams_by_id: dict[int, str],
+    *,
+    initial_offset: int = 0,
 ) -> tuple[str, ResolvedPlan | None]:
     state: dict[str, Any] = {
         "transfers": [True] * len(proposal.transfers),
@@ -187,7 +223,7 @@ def run_approval_loop(
         "captain": True,
         "chip": bool(proposal.suggested_chip),
     }
-    offset = tg.flush_updates()
+    offset = initial_offset
     plan = resolve_selection(proposal, my_team, elements_by_id, state, max_hits=config.max_hits)
     text, markup = render_proposal(proposal, elements_by_id, teams_by_id, state, plan, dry_run=config.dry_run)
     msg_id = tg.send_text(text, reply_markup=markup)
@@ -225,7 +261,11 @@ def run_approval_loop(
                 tg.answer_callback(cb["id"], "Chip toggle updated.")
             elif action == "tg:skip":
                 tg.answer_callback(cb["id"], "Skipping this Gameweek.")
-                tg.edit_text(msg_id, f"<b>FPL Agent — GW{proposal.event_id}</b>\n🛑 Skipped. No changes made.", reply_markup={"inline_keyboard": []})
+                tg.edit_text(
+                    msg_id,
+                    f"<b>FPL Agent — GW{proposal.event_id}</b>\n🛑 Skipped. No changes made.",
+                    reply_markup={"inline_keyboard": []},
+                )
                 return "skip", None
             elif action == "tg:commit":
                 plan = resolve_selection(proposal, my_team, elements_by_id, state, max_hits=config.max_hits)
@@ -245,5 +285,9 @@ def run_approval_loop(
             text, markup = render_proposal(proposal, elements_by_id, teams_by_id, state, plan, dry_run=config.dry_run)
             tg.edit_text(msg_id, text, reply_markup=markup)
 
-    tg.edit_text(msg_id, f"<b>FPL Agent — GW{proposal.event_id}</b>\n⏰ Timed out — will retry next hour if still before deadline.", reply_markup={"inline_keyboard": []})
+    tg.edit_text(
+        msg_id,
+        f"<b>FPL Agent — GW{proposal.event_id}</b>\n⏰ Timed out — will retry next hour if still before deadline.",
+        reply_markup={"inline_keyboard": []},
+    )
     return "timeout", None

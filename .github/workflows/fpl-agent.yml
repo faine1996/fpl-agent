@@ -30,13 +30,15 @@ jobs:
       FPL_TEAM_ID: ${{ secrets.FPL_TEAM_ID }}
       FPL_REFRESH_TOKEN: ${{ secrets.FPL_REFRESH_TOKEN }}
       FPL_OIDC_TOKEN_URL: ${{ secrets.FPL_OIDC_TOKEN_URL || 'https://account.premierleague.com/as/token' }}
-      FPL_OIDC_CLIENT_ID: ${{ secrets.FPL_OIDC_CLIENT_ID || '1f243d70-a140-4035-8c41-341f5af5aa12' }}
+      FPL_OIDC_CLIENT_ID: ${{ secrets.FPL_OIDC_CLIENT_ID || 'bfcbaf69-aade-4c1b-8f00-c1cb8a193030' }}
       FPL_ACCESS_TOKEN: ${{ secrets.FPL_ACCESS_TOKEN }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       GH_ADMIN_TOKEN: ${{ secrets.GH_ADMIN_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
       FPL_LAST_HANDLED_GW: ${{ vars.FPL_LAST_HANDLED_GW || '0' }}
+      FPL_CHIP_PLAN: ${{ vars.FPL_CHIP_PLAN || '{}' }}
+      FPL_OVERRIDES: ${{ vars.FPL_OVERRIDES || '{}' }}
       FPL_DEADLINE_WINDOW_HOURS: "5.0"
       FPL_MAX_HITS: "0"
       FPL_DRY_RUN: ${{ vars.FPL_DRY_RUN || 'true' }}
