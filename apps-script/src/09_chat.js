@@ -5,6 +5,8 @@ const HELP = [
   'Tap a button below or just write to me, for example:',
   '• who should I captain?',
   '• is Saka fit?',
+  '• all injuries',
+  '• Arsenal injuries',
   '• Palmer or Rice?',
   '• captain Haaland',
   '• bench Virgil',
@@ -56,6 +58,9 @@ function parseMessage_(raw) {
   if (/^(captain options|captain|captains|who (should|do) i captain|who should be (my )?captain|best captain)( this week)?$/.test(bare)) return { intent: 'captain_options' };
   if (/^(clear|reset|undo|forget (my changes|everything|it|that)|clear my changes|start over)$/.test(bare)) return { intent: 'clear' };
 
+  const injuries = parseInjuries_(bare);
+  if (injuries) return injuries;
+
   const isQuestion = /\?\s*$/.test(text) || /^(should|who|what|which|when|why|how|is|are|can|will|do|does|would)\b/.test(text);
   let m = /^(?:should i (?:start|play|captain|pick|buy|get|sell) )?(.{2,30}?) or (.{2,30})$/.exec(bare);
   if (m && !/\b(transfer|chip|hit|wait|hold|save)\b/.test(bare)) return { intent: 'compare', names: [m[1], m[2]] };
@@ -92,9 +97,28 @@ function guessPlayers_(text, game) {
   return found.length ? { intent: 'player', names: found.map((p) => p.first_name + ' ' + p.second_name) } : null;
 }
 
+/** "all injuries", "who is injured at Spurs", "Arsenal team news". The club name is checked later against FPL. */
+function parseInjuries_(bare) {
+  const topic = '(?:injuries|injury(?: news| list| updates?)?|injured(?: players)?|suspensions|suspended(?: players)?|team news)';
+  const filler = '(?:(?:show me|show|give me|list|tell me|what are|which players are|who is|who\'s|is anyone|anyone|any|all|the|latest) )*';
+  if (!new RegExp('\\b' + topic + '\\b').test(bare)) return null;
+  if (/\b(captain|vice|start|bench|sell|buy|swap|transfer|replace|unless|if)\b/.test(bare)) return null;
+  const mine = /\b(my|our)\b/.test(bare);
+  if (!mine && /\b(all|every|everyone|everybody|league|whole|entire)\b/.test(bare)
+    && !new RegExp('^' + filler + topic + ' (?:at|for|in|from) (?!.*\\b(?:league|clubs?|teams?)\\b)').test(bare)
+    && !new RegExp('^all (?!(?:the|league|premier|teams?|clubs?|players?|current)\\b).+ ' + topic + '$').test(bare)) return { intent: 'all_news' };
+  if (new RegExp('^' + filler + topic + '$').test(bare)) return { intent: /suspen/.test(bare) ? 'all_news' : 'news' };
+  const at = new RegExp('^' + filler + topic + ' (?:at|for|in|from) (?:the )?(.{2,30})$').exec(bare);
+  const before = !/^is /.test(bare) && new RegExp('^' + filler + '(.{2,30}?)(?:\'s)? ' + topic + '$').exec(bare);
+  const club = (at || before || [])[1];
+  if (!club) return null;
+  if (mine) return { intent: 'news' };
+  return { intent: 'club_news', names: [club] };
+}
+
 const CHAT_RULES = [
   'You are the chat front end of a Fantasy Premier League helper. Classify the message and, for a question, answer it.',
-  'Intents: advice (wants the recommended team), captain_options, news (injury or team news), status (deadline or settings), help,',
+  'Intents: advice (wants the recommended team), captain_options, news (injuries in the user\'s own squad), all_news (injuries across the league), club_news (injuries at one club; names = [club]), status (deadline or settings), help,',
   'player (asks about named players), captain/vice/start/bench (a clear instruction about one named player),',
   'transfer (a clear instruction to swap; names = [player to sell, player to buy]), chip (a clear instruction; set chip), clear (forget earlier instructions),',
   'question (anything else about FPL), other (not about FPL).',
@@ -132,7 +156,7 @@ function readWithGemini_(text, advice) {
   const answer = askGemini_(CHAT_RULES, { message: text.slice(0, 500), facts: facts }, {
     type: 'object',
     properties: {
-      intent: { type: 'string', enum: ['advice', 'captain_options', 'news', 'status', 'help', 'player', 'captain', 'vice', 'start', 'bench', 'transfer', 'chip', 'clear', 'question', 'other'] },
+      intent: { type: 'string', enum: ['advice', 'captain_options', 'news', 'all_news', 'club_news', 'status', 'help', 'player', 'captain', 'vice', 'start', 'bench', 'transfer', 'chip', 'clear', 'question', 'other'] },
       names: { type: 'array', items: { type: 'string' } },
       chip: { type: 'string', enum: ['wildcard', 'freehit', 'bboost', '3xc', 'none'] },
       answer: { type: 'string' },
@@ -324,6 +348,14 @@ function handleText_(text) {
     case 'advice': return sendAdvice_();
     case 'captain_options': return sendCaptains_();
     case 'news': return sendNews_();
+    case 'all_news': return sendAllInjuries_();
+    case 'club_news': {
+      const game = loadGame_();
+      const club = findClub_((request.names || [])[0], game);
+      if (club) return sendClubInjuries_(game, club.id);
+      request = { intent: 'player', names: request.names }; // "Saka injury news" names a player, not a club.
+      break;
+    }
     case 'status': return sendStatus_();
     case 'help': return send_(HELP);
     case 'clear': return clearRequests_();
@@ -363,6 +395,10 @@ function handleButton_(query) {
   if (data === 'advice') return sendAdvice_();
   if (data === 'captain') return sendCaptains_();
   if (data === 'news') return sendNews_();
+  if (data === 'inj') return sendAllInjuries_();
+  if (data === 'injall') return sendAllInjuries_(query.message.message_id);
+  const club = /^inj:(\d+)$/.exec(data);
+  if (club) return sendClubInjuries_(loadGame_(), Number(club[1]), query.message.message_id);
   if (data === 'clear') return clearRequests_();
   if (data === 'review') return startReview_();
   return undefined;

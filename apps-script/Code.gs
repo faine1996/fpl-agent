@@ -1,5 +1,59 @@
 // Generated from apps-script/src by `node apps-script/build.js`. Edit the files in src, not this one.
 
+// ---------- 00_setup.js ----------
+// First in Code.gs on purpose: the editor's Run menu starts on the first function.
+
+/** Run this once from the editor, and again after changing any script property. Safe to repeat. */
+function setup() {
+  const missing = ['TELEGRAM_BOT_TOKEN', 'FPL_TEAM_ID'].filter((n) => !setting_(n));
+  if (missing.length) throw new Error('Add these script properties first: ' + missing.join(', '));
+  const url = setting_('WEB_APP_URL');
+  if (!setting_('TELEGRAM_CHAT_ID')) {
+    telegram_('deleteWebhook', {});
+    const chats = telegram_('getUpdates', { timeout: 0 }).map((u) => u.message).filter((m) => m && m.chat.type === 'private')
+      .map((m) => m.chat.id + ' (' + (m.chat.first_name || '') + ')');
+    throw new Error(chats.length ? 'Add the script property TELEGRAM_CHAT_ID. People who wrote to the bot: ' + Array.from(new Set(chats)).join(', ')
+      : 'Send any message to your bot in Telegram, then run setup again to see your chat ID.');
+  }
+  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)) throw new Error('Add the script property WEB_APP_URL. It is the web app link that ends in /exec, under Deploy > Manage deployments.');
+  const page = http_(url, { followRedirects: false });
+  if (page.code !== 200) {
+    throw new Error('The web app is not open to Telegram (HTTP ' + page.code + '). In Deploy > Manage deployments set "Execute as" to Me and "Who has access" to Anyone.');
+  }
+
+  const game = loadGame_();
+  if (!game.event) throw new Error('FPL shows no upcoming gameweek.');
+  const team = loadTeam_(game);
+  let news = 'working';
+  try {
+    getJson_(INJURY_FEED);
+  } catch (err) {
+    news = 'not reachable, FPL news only';
+  }
+  const gemini = !setting_('GEMINI_API_KEY') ? 'no key, built-in wording'
+    : askGemini_('Reply with ok set to true.', {}, { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }, 30) ? 'working' : 'not answering, built-in wording';
+
+  if (!setting_('S_WEBHOOK_KEY')) props_().setProperty('S_WEBHOOK_KEY', (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''));
+  telegram_('setWebhook', {
+    url: url + '?k=' + setting_('S_WEBHOOK_KEY'), allowed_updates: ['message', 'callback_query'], drop_pending_updates: true, max_connections: 5,
+  });
+  ScriptApp.getProjectTriggers().filter((t) => t.getHandlerFunction() === 'tick').forEach((t) => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('tick').timeBased().everyMinutes(15).create();
+  props_().setProperty('S_LAST_TICK', String(Date.now()));
+
+  const times = sendTimes_(game.event);
+  send_([
+    '<b>Your FPL helper is ready.</b>',
+    'Team: ' + escapeHtml_(team.name || 'read through your FPL login'),
+    'Next: GW' + game.event.id + ', deadline ' + israelTime_(times.deadline) + ' (Israel time)',
+    'First advice: ' + israelTime_(times.first) + '. Final advice: ' + israelTime_(times.final) + '.',
+    'Club news: ' + news + '. Gemini: ' + gemini + '.',
+    'Saving: ' + (liveMode_() ? 'real team, only after you tap the save button' : 'practice only'),
+    '', 'Tap <b>Team advice</b> below to try it.',
+  ].join('\n'));
+  log_('Setup finished. Check Telegram for a message from your bot.');
+}
+
 // ---------- 01_util.js ----------
 const TZ = 'Asia/Jerusalem';
 const FPL_API = 'https://fantasy.premierleague.com/api';
@@ -1138,8 +1192,9 @@ function adviceButtons_() {
   return {
     inline_keyboard: [
       [{ text: 'Review and save this team', callback_data: 'review' }],
-      [{ text: 'Captain options', callback_data: 'captain' }, { text: 'Injury news', callback_data: 'news' }],
-      [{ text: 'Refresh', callback_data: 'advice' }, { text: 'Open FPL', url: 'https://fantasy.premierleague.com/transfers' }],
+      [{ text: 'Injury news', callback_data: 'news' }, { text: 'All injuries', callback_data: 'inj' }],
+      [{ text: 'Captain options', callback_data: 'captain' }, { text: 'Refresh', callback_data: 'advice' }],
+      [{ text: 'Open FPL', url: 'https://fantasy.premierleague.com/transfers' }],
     ],
   };
 }
@@ -1166,7 +1221,7 @@ function telegram_(method, payload) {
 }
 
 const KEYBOARD = {
-  keyboard: [[{ text: 'Team advice' }, { text: 'Injury news' }], [{ text: 'Captain options' }, { text: 'Status' }], [{ text: 'Help' }]],
+  keyboard: [[{ text: 'Team advice' }, { text: 'Captain options' }], [{ text: 'Injury news' }, { text: 'All injuries' }], [{ text: 'Status' }, { text: 'Help' }]],
   resize_keyboard: true,
   is_persistent: true,
   input_field_placeholder: 'Ask me anything about your team',
@@ -1353,6 +1408,125 @@ function commitReview_(id, messageId) {
     : '<b>FPL accepted the save, but I could not confirm the result.</b> Open the FPL app and check your team.');
 }
 
+// ---------- 08_injuries.js ----------
+// Injuries and bans for the whole league, from FPL's own flags.
+const LEFT_CLUB = /\b(joined|loan|departed|left|permanent\w*|free agent|returned to|released|contract)\b/i;
+const OVERVIEW_LIMITS = { out: 15, suspended: 10, doubtful: 15 };
+const GROUP_TITLES = { out: 'Out', suspended: 'Suspended', doubtful: 'Doubtful' };
+const CLUB_NICKNAMES = {
+  'man united': 'MUN', 'man u': 'MUN', 'manchester united': 'MUN', 'manchester city': 'MCI', tottenham: 'TOT', 'tottenham hotspur': 'TOT',
+  'nottingham forest': 'NFO', wolves: 'WOL', 'wolverhampton wanderers': 'WOL', 'west ham united': 'WHU', 'brighton and hove albion': 'BHA',
+};
+
+/** Flagged players in three groups, most-owned first, and how many were left out because they no longer play there. */
+function leagueInjuries_(game, teamId) {
+  const groups = { out: [], suspended: [], doubtful: [] };
+  let gone = 0;
+  game.bootstrap.elements
+    .filter((p) => (!teamId || p.team === teamId) && fplFlag_(p))
+    .sort((a, b) => num_(b.selected_by_percent) - num_(a.selected_by_percent) || b.total_points - a.total_points)
+    .forEach((p) => {
+      if (p.status === 'u' && LEFT_CLUB.test(p.news || '')) gone += 1;
+      else groups[p.status === 's' ? 'suspended' : p.status === 'd' || p.status === 'a' ? 'doubtful' : 'out'].push(p);
+    });
+  return { groups: groups, gone: gone, total: groups.out.length + groups.suspended.length + groups.doubtful.length };
+}
+
+function findClub_(query, game) {
+  const target = normText_(query).replace(/['’]s$/, '').replace(/^the /, '');
+  if (target.length < 3) return null;
+  const teams = game.bootstrap.teams;
+  const code = CLUB_NICKNAMES[target];
+  const exact = teams.find((t) => t.short_name === code || normText_(t.name) === target || normText_(t.short_name) === target);
+  if (exact) return exact;
+  const close = teams.filter((t) => target.startsWith(normText_(t.name) + ' ') || mentions_(t.name, [target]));
+  return close.length === 1 ? close[0] : null;
+}
+
+function injuryLine_(game, player, withClub) {
+  const flag = fplFlag_(player);
+  const link = !withClub && flag.url ? ', <a href="' + escapeHtml_(flag.url) + '">club link</a>' : '';
+  return '• <b>' + escapeHtml_(player.web_name) + '</b> (' + (withClub ? game.teams[player.team].short_name + ', ' : '')
+    + num_(player.selected_by_percent).toFixed(1) + '%): ' + escapeHtml_(flag.text) + (flag.at ? ' (' + flag.at + link + ')' : '');
+}
+
+function goneText_(count) {
+  return count ? ['Not listed: ' + count + (count === 1 ? ' player who has' : ' players who have') + ' left or gone on loan.'] : [];
+}
+
+const INJURY_SOURCE = 'Source: FPL. The date is when FPL posted the news, and the % is the share of FPL teams that own the player.';
+
+function clubButtons_(game, extra) {
+  const buttons = game.bootstrap.teams.map((t) => ({ text: t.short_name + ' ' + leagueInjuries_(game, t.id).total, callback_data: 'inj:' + t.id }));
+  const rows = extra || [];
+  for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
+  return { inline_keyboard: rows };
+}
+
+function renderAllInjuries_(game) {
+  const found = leagueInjuries_(game);
+  const limits = Object.assign({}, OVERVIEW_LIMITS);
+  for (;;) {
+    const lines = ['<b>Injuries and bans: all clubs</b>', found.total + ' players are out, suspended or doubtful. Most-owned first.'];
+    let shown = 0;
+    Object.keys(GROUP_TITLES).forEach((key) => {
+      const all = found.groups[key];
+      if (!all.length) return;
+      const some = all.slice(0, limits[key]);
+      shown += some.length;
+      lines.push('', '<b>' + GROUP_TITLES[key] + '</b> (' + (some.length < all.length ? 'showing ' + some.length + ' of ' : '') + all.length + ')');
+      some.forEach((p) => lines.push(injuryLine_(game, p, true)));
+    });
+    lines.push('');
+    if (shown < found.total) lines.push('<b>' + (found.total - shown) + ' more are not shown.</b> Tap a club below to see everyone there.');
+    goneText_(found.gone).forEach((line) => lines.push(line));
+    lines.push(INJURY_SOURCE);
+    const text = lines.join('\n');
+    if (visibleLength_(text) <= MAX_MESSAGE) return text;
+    const longest = Object.keys(limits).sort((a, b) => limits[b] - limits[a])[0];
+    if (limits[longest] <= 1) return text;
+    limits[longest] -= 1;
+  }
+}
+
+/** Every flagged player at one club. Returns more than one message if they do not fit, and drops nobody. */
+function renderClubInjuries_(game, teamId) {
+  const found = leagueInjuries_(game, teamId);
+  const lines = ['<b>Injuries and bans: ' + escapeHtml_(game.teams[teamId].name) + '</b>'];
+  if (!found.total) lines.push('FPL lists no injured, suspended or doubtful players.');
+  Object.keys(GROUP_TITLES).filter((key) => found.groups[key].length).forEach((key) => {
+    lines.push('', '<b>' + GROUP_TITLES[key] + '</b> (' + found.groups[key].length + ')');
+    found.groups[key].forEach((p) => lines.push(injuryLine_(game, p, false)));
+  });
+  lines.push('');
+  goneText_(found.gone).forEach((line) => lines.push(line));
+  lines.push(INJURY_SOURCE);
+  const messages = [''];
+  lines.forEach((line) => {
+    const longer = messages[messages.length - 1] + (messages[messages.length - 1] ? '\n' : '') + line;
+    if (visibleLength_(longer) <= MAX_MESSAGE) messages[messages.length - 1] = longer;
+    else messages.push(line);
+  });
+  return messages;
+}
+
+/** With `messageId` the list replaces that message, so browsing clubs does not fill the chat. */
+function sendAllInjuries_(messageId) {
+  const game = loadGame_();
+  const text = renderAllInjuries_(game);
+  return messageId ? edit_(messageId, text, clubButtons_(game)) : send_(text, clubButtons_(game));
+}
+
+function sendClubInjuries_(game, teamId, messageId) {
+  if (!game.teams[teamId]) return undefined;
+  const messages = renderClubInjuries_(game, teamId);
+  const markup = clubButtons_(game, [[{ text: '← All clubs', callback_data: 'injall' }]]);
+  if (messageId) edit_(messageId, messages[0], markup);
+  else send_(messages[0], markup);
+  messages.slice(1).forEach((text) => send_(text));
+  return undefined;
+}
+
 // ---------- 09_chat.js ----------
 const HELP = [
   '<b>I help with your FPL team.</b>',
@@ -1361,6 +1535,8 @@ const HELP = [
   'Tap a button below or just write to me, for example:',
   '• who should I captain?',
   '• is Saka fit?',
+  '• all injuries',
+  '• Arsenal injuries',
   '• Palmer or Rice?',
   '• captain Haaland',
   '• bench Virgil',
@@ -1412,6 +1588,9 @@ function parseMessage_(raw) {
   if (/^(captain options|captain|captains|who (should|do) i captain|who should be (my )?captain|best captain)( this week)?$/.test(bare)) return { intent: 'captain_options' };
   if (/^(clear|reset|undo|forget (my changes|everything|it|that)|clear my changes|start over)$/.test(bare)) return { intent: 'clear' };
 
+  const injuries = parseInjuries_(bare);
+  if (injuries) return injuries;
+
   const isQuestion = /\?\s*$/.test(text) || /^(should|who|what|which|when|why|how|is|are|can|will|do|does|would)\b/.test(text);
   let m = /^(?:should i (?:start|play|captain|pick|buy|get|sell) )?(.{2,30}?) or (.{2,30})$/.exec(bare);
   if (m && !/\b(transfer|chip|hit|wait|hold|save)\b/.test(bare)) return { intent: 'compare', names: [m[1], m[2]] };
@@ -1448,9 +1627,28 @@ function guessPlayers_(text, game) {
   return found.length ? { intent: 'player', names: found.map((p) => p.first_name + ' ' + p.second_name) } : null;
 }
 
+/** "all injuries", "who is injured at Spurs", "Arsenal team news". The club name is checked later against FPL. */
+function parseInjuries_(bare) {
+  const topic = '(?:injuries|injury(?: news| list| updates?)?|injured(?: players)?|suspensions|suspended(?: players)?|team news)';
+  const filler = '(?:(?:show me|show|give me|list|tell me|what are|which players are|who is|who\'s|is anyone|anyone|any|all|the|latest) )*';
+  if (!new RegExp('\\b' + topic + '\\b').test(bare)) return null;
+  if (/\b(captain|vice|start|bench|sell|buy|swap|transfer|replace|unless|if)\b/.test(bare)) return null;
+  const mine = /\b(my|our)\b/.test(bare);
+  if (!mine && /\b(all|every|everyone|everybody|league|whole|entire)\b/.test(bare)
+    && !new RegExp('^' + filler + topic + ' (?:at|for|in|from) (?!.*\\b(?:league|clubs?|teams?)\\b)').test(bare)
+    && !new RegExp('^all (?!(?:the|league|premier|teams?|clubs?|players?|current)\\b).+ ' + topic + '$').test(bare)) return { intent: 'all_news' };
+  if (new RegExp('^' + filler + topic + '$').test(bare)) return { intent: /suspen/.test(bare) ? 'all_news' : 'news' };
+  const at = new RegExp('^' + filler + topic + ' (?:at|for|in|from) (?:the )?(.{2,30})$').exec(bare);
+  const before = !/^is /.test(bare) && new RegExp('^' + filler + '(.{2,30}?)(?:\'s)? ' + topic + '$').exec(bare);
+  const club = (at || before || [])[1];
+  if (!club) return null;
+  if (mine) return { intent: 'news' };
+  return { intent: 'club_news', names: [club] };
+}
+
 const CHAT_RULES = [
   'You are the chat front end of a Fantasy Premier League helper. Classify the message and, for a question, answer it.',
-  'Intents: advice (wants the recommended team), captain_options, news (injury or team news), status (deadline or settings), help,',
+  'Intents: advice (wants the recommended team), captain_options, news (injuries in the user\'s own squad), all_news (injuries across the league), club_news (injuries at one club; names = [club]), status (deadline or settings), help,',
   'player (asks about named players), captain/vice/start/bench (a clear instruction about one named player),',
   'transfer (a clear instruction to swap; names = [player to sell, player to buy]), chip (a clear instruction; set chip), clear (forget earlier instructions),',
   'question (anything else about FPL), other (not about FPL).',
@@ -1488,7 +1686,7 @@ function readWithGemini_(text, advice) {
   const answer = askGemini_(CHAT_RULES, { message: text.slice(0, 500), facts: facts }, {
     type: 'object',
     properties: {
-      intent: { type: 'string', enum: ['advice', 'captain_options', 'news', 'status', 'help', 'player', 'captain', 'vice', 'start', 'bench', 'transfer', 'chip', 'clear', 'question', 'other'] },
+      intent: { type: 'string', enum: ['advice', 'captain_options', 'news', 'all_news', 'club_news', 'status', 'help', 'player', 'captain', 'vice', 'start', 'bench', 'transfer', 'chip', 'clear', 'question', 'other'] },
       names: { type: 'array', items: { type: 'string' } },
       chip: { type: 'string', enum: ['wildcard', 'freehit', 'bboost', '3xc', 'none'] },
       answer: { type: 'string' },
@@ -1680,6 +1878,14 @@ function handleText_(text) {
     case 'advice': return sendAdvice_();
     case 'captain_options': return sendCaptains_();
     case 'news': return sendNews_();
+    case 'all_news': return sendAllInjuries_();
+    case 'club_news': {
+      const game = loadGame_();
+      const club = findClub_((request.names || [])[0], game);
+      if (club) return sendClubInjuries_(game, club.id);
+      request = { intent: 'player', names: request.names }; // "Saka injury news" names a player, not a club.
+      break;
+    }
     case 'status': return sendStatus_();
     case 'help': return send_(HELP);
     case 'clear': return clearRequests_();
@@ -1719,6 +1925,10 @@ function handleButton_(query) {
   if (data === 'advice') return sendAdvice_();
   if (data === 'captain') return sendCaptains_();
   if (data === 'news') return sendNews_();
+  if (data === 'inj') return sendAllInjuries_();
+  if (data === 'injall') return sendAllInjuries_(query.message.message_id);
+  const club = /^inj:(\d+)$/.exec(data);
+  if (club) return sendClubInjuries_(loadGame_(), Number(club[1]), query.message.message_id);
   if (data === 'clear') return clearRequests_();
   if (data === 'review') return startReview_();
   return undefined;
@@ -1886,57 +2096,6 @@ function doPost(e) {
     log_('Webhook problem: ' + err.message);
   }
   return reply_();
-}
-
-/** Run this once from the editor, and again after changing any script property. Safe to repeat. */
-function setup() {
-  const missing = ['TELEGRAM_BOT_TOKEN', 'FPL_TEAM_ID'].filter((n) => !setting_(n));
-  if (missing.length) throw new Error('Add these script properties first: ' + missing.join(', '));
-  const url = setting_('WEB_APP_URL') || String(ScriptApp.getService().getUrl() || '');
-  if (!setting_('TELEGRAM_CHAT_ID')) {
-    telegram_('deleteWebhook', {});
-    const chats = telegram_('getUpdates', { timeout: 0 }).map((u) => u.message).filter((m) => m && m.chat.type === 'private')
-      .map((m) => m.chat.id + ' (' + (m.chat.first_name || '') + ')');
-    throw new Error(chats.length ? 'Add the script property TELEGRAM_CHAT_ID. People who wrote to the bot: ' + Array.from(new Set(chats)).join(', ')
-      : 'Send any message to your bot in Telegram, then run setup again to see your chat ID.');
-  }
-  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)) throw new Error('Add the script property WEB_APP_URL. It is the web app link that ends in /exec, under Deploy > Manage deployments.');
-  const page = http_(url, { followRedirects: false });
-  if (page.code !== 200) {
-    throw new Error('The web app is not open to Telegram (HTTP ' + page.code + '). In Deploy > Manage deployments set "Execute as" to Me and "Who has access" to Anyone.');
-  }
-
-  const game = loadGame_();
-  if (!game.event) throw new Error('FPL shows no upcoming gameweek.');
-  const team = loadTeam_(game);
-  let news = 'working';
-  try {
-    getJson_(INJURY_FEED);
-  } catch (err) {
-    news = 'not reachable, FPL news only';
-  }
-  const gemini = !setting_('GEMINI_API_KEY') ? 'no key, built-in wording'
-    : askGemini_('Reply with ok set to true.', {}, { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }, 30) ? 'working' : 'not answering, built-in wording';
-
-  if (!setting_('S_WEBHOOK_KEY')) props_().setProperty('S_WEBHOOK_KEY', (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''));
-  telegram_('setWebhook', {
-    url: url + '?k=' + setting_('S_WEBHOOK_KEY'), allowed_updates: ['message', 'callback_query'], drop_pending_updates: true, max_connections: 5,
-  });
-  ScriptApp.getProjectTriggers().filter((t) => t.getHandlerFunction() === 'tick').forEach((t) => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('tick').timeBased().everyMinutes(15).create();
-  props_().setProperty('S_LAST_TICK', String(Date.now()));
-
-  const times = sendTimes_(game.event);
-  send_([
-    '<b>Your FPL helper is ready.</b>',
-    'Team: ' + escapeHtml_(team.name || 'read through your FPL login'),
-    'Next: GW' + game.event.id + ', deadline ' + israelTime_(times.deadline) + ' (Israel time)',
-    'First advice: ' + israelTime_(times.first) + '. Final advice: ' + israelTime_(times.final) + '.',
-    'Club news: ' + news + '. Gemini: ' + gemini + '.',
-    'Saving: ' + (liveMode_() ? 'real team, only after you tap the save button' : 'practice only'),
-    '', 'Tap <b>Team advice</b> below to try it.',
-  ].join('\n'));
-  log_('Setup finished. Check Telegram for a message from your bot.');
 }
 
 /** Turns the helper off: no more scheduled messages or replies. */

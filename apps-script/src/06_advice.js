@@ -182,8 +182,9 @@ function adviceButtons_() {
   return {
     inline_keyboard: [
       [{ text: 'Review and save this team', callback_data: 'review' }],
-      [{ text: 'Captain options', callback_data: 'captain' }, { text: 'Injury news', callback_data: 'news' }],
-      [{ text: 'Refresh', callback_data: 'advice' }, { text: 'Open FPL', url: 'https://fantasy.premierleague.com/transfers' }],
+      [{ text: 'Injury news', callback_data: 'news' }, { text: 'All injuries', callback_data: 'inj' }],
+      [{ text: 'Captain options', callback_data: 'captain' }, { text: 'Refresh', callback_data: 'advice' }],
+      [{ text: 'Open FPL', url: 'https://fantasy.premierleague.com/transfers' }],
     ],
   };
 }

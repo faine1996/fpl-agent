@@ -482,6 +482,121 @@ test('a typed message or a manipulated Gemini answer can never save the team', (
   assert.equal(w.fpl.length, 0);
 });
 
+// ---------- League injuries ----------
+
+/** The snapshot with only these players flagged. Rows: [club, name, status, news, owned %, chance]. */
+function injuredWorld(rows, props) {
+  const data = clone(snap);
+  data.bootstrap.elements.forEach((p) => Object.assign(p, { status: 'a', news: '', chance_of_playing_next_round: null }));
+  rows.forEach(([club, name, status, news, owned, chance = 0], i) => {
+    const base = data.bootstrap.elements[i];
+    Object.assign(base, {
+      web_name: name, first_name: 'Test', second_name: name, status, news, selected_by_percent: String(owned), chance_of_playing_next_round: chance,
+      news_added: '2026-12-28T10:00:00Z', scout_news_link: '', team: data.bootstrap.teams.find((t) => t.short_name === club).id,
+    });
+  });
+  return world({ data, props });
+}
+
+const LEAGUE = [
+  ['ARS', 'Lowowned', 'i', 'Knee injury - Unknown return date', 0.4],
+  ['ARS', 'Highowned', 'i', 'Thigh injury - Expected back 2 Jan', 30.5],
+  ['CHE', 'Banned', 's', 'Suspended until 2 Jan', 2.0],
+  ['TOT', 'Maybe', 'd', 'Illness - 75% chance of playing', 5.0, 75],
+  ['TOT', 'Parent', 'n', 'Ineligible to face parent club - Expected back 6 Jan', 1.0],
+  ['LIV', 'Unlisted', 'u', 'not included in squad.', 0.2],
+  ['ARS', 'Loaned', 'u', 'Has joined Getafe on loan for the rest of the season', 9.0],
+  ['ARS', 'Sold', 'u', 'Has joined Al Hilal permanently', 9.0],
+  ['CHE', 'Freed', 'u', 'has departed the club as a free agent.', 9.0],
+  ['CHE', 'Backhome', 'u', 'has returned to Real Madrid', 9.0],
+];
+
+test('the league list groups players, puts the most owned first, and leaves out departures by count', () => {
+  const w = injuredWorld(LEAGUE);
+  w.say('All injuries');
+  const { text, reply_markup: markup } = w.last();
+  const order = ['<b>Out</b> (4)', 'Highowned', 'Parent', 'Lowowned', 'Unlisted', '<b>Suspended</b> (1)', 'Banned', '<b>Doubtful</b> (1)', 'Maybe'].map((part) => text.indexOf(part));
+  assert.ok(order.every((at, i) => at > (i ? order[i - 1] : 0)), order.join());
+  assert.match(text, /Highowned<\/b> \(ARS, 30\.5%\): Thigh injury - Expected back 2 Jan \(28 Dec\)/);
+  assert.doesNotMatch(text, /Loaned|Sold|Freed|Backhome|not shown/);
+  assert.match(text, /Not listed: 4 players who have left or gone on loan/);
+  assert.match(text, /Source: FPL/);
+  assert.equal(markup.inline_keyboard.flat().length, 20);
+  assert.ok(markup.inline_keyboard.flat().some((b) => b.text === 'ARS 2'));
+});
+
+test('a long league list says how many are hidden, and the club pages together show everyone', () => {
+  const clubs = snap.bootstrap.teams.map((t) => t.short_name);
+  const rows = Array.from({ length: 400 }, (_, i) => [clubs[i % 20], 'Player' + String(i).padStart(3, '0') + 'x', ['i', 's', 'd'][i % 3],
+    'A rather long injury description that FPL might write one day - Unknown return date', (400 - i) / 10]);
+  const w = injuredWorld(rows);
+  w.say('all injuries');
+  const overview = w.last();
+  assert.ok(w.call('visibleLength_', overview.text) <= 3900);
+  const shown = overview.text.match(/Player\d{3}x/g).length;
+  assert.equal(Number(/(\d+) more are not shown/.exec(overview.text)[1]), 400 - shown);
+  assert.match(overview.text, /Tap a club below to see everyone there/);
+  const seen = new Set();
+  buttons(overview).forEach((b) => {
+    w.sent.length = 0;
+    w.tap(b.callback_data, 5);
+    const pages = w.sent.filter((m) => m.text && m.method !== 'answerCallbackQuery');
+    pages.forEach((m) => {
+      assert.ok(w.call('visibleLength_', m.text) <= 3900);
+      (m.text.match(/Player\d{3}x/g) || []).forEach((name) => seen.add(name));
+    });
+  });
+  assert.equal(seen.size, 400);
+});
+
+test('a club page that does not fit continues in another message without losing anyone', () => {
+  const rows = Array.from({ length: 60 }, (_, i) => ['ARS', 'Player' + String(i).padStart(3, '0') + 'x', 'i', 'A rather long injury description that FPL might write - Unknown return date', 1]);
+  const w = injuredWorld(rows);
+  w.say('Arsenal injuries');
+  assert.ok(w.messages().length > 1);
+  assert.equal(w.messages().flatMap((m) => m.text.match(/Player\d{3}x/g) || []).length, 60);
+});
+
+test('browsing clubs edits the list in place, and the advice button opens a new message', () => {
+  const w = injuredWorld(LEAGUE);
+  w.tap('inj', 3);
+  assert.equal(w.last().method, 'sendMessage');
+  const arsenal = buttons(w.last()).find((b) => b.text.startsWith('ARS'));
+  w.tap(arsenal.callback_data, 4);
+  assert.equal(w.last().method, 'editMessageText');
+  assert.equal(w.last().message_id, 4);
+  assert.match(w.last().text, /Injuries and bans: Arsenal/);
+  assert.doesNotMatch(w.last().text, /Banned|Maybe/);
+  press(w, 'All clubs');
+  assert.match(w.last().text, /all clubs/);
+  w.tap('inj:999', 4);
+  assert.match(w.last().text, /all clubs/);
+});
+
+test('injury phrases reach the squad, the league, a club or a player without Gemini', () => {
+  const w = injuredWorld(LEAGUE);
+  const intent = (text) => clone(w.call('parseMessage_', text));
+  for (const text of ['All injuries', 'show me all the injuries', 'league injuries', 'who is injured in the league?', 'injuries across the league', 'every injury in the premier league', 'suspended players']) assert.equal(intent(text).intent, 'all_news', text);
+  for (const text of ['Injury news', 'injuries', 'any injuries?', 'latest injury news', 'my injuries', 'are all my players injured?']) assert.equal(intent(text).intent, 'news', text);
+  for (const text of ['captain Salah unless he is injured', 'sell all injured players']) assert.equal(intent(text), null, text);
+  for (const [text, club] of [['Arsenal injuries', 'Arsenal'], ['all Arsenal injuries', 'Arsenal'], ["Arsenal's injuries", 'Arsenal'], ['who is injured at Spurs?', 'Spurs'],
+    ['any Villa injuries', 'Aston Villa'], ['man united team news', 'Man Utd'], ['injuries at Nottingham Forest', 'Nott&#39;m Forest'], ['Leeds injuries', 'Leeds']]) {
+    w.say(text);
+    assert.ok(w.last().text.includes('Injuries and bans: ' + club.replace('&#39;', "'")), text + ' -> ' + w.last().text.slice(0, 80));
+  }
+  assert.match(w.last().text, /no injured, suspended or doubtful players/);
+  w.say('Highowned injury news');
+  assert.match(w.last().text, /Highowned<\/b> \(ARS.*Thigh injury/s);
+});
+
+test('the buttons are visible: on the keyboard and under the advice', () => {
+  const w = world();
+  w.say('help');
+  assert.deepEqual(clone(w.last().reply_markup.keyboard[1].map((b) => b.text)), ['Injury news', 'All injuries']);
+  w.say('Team advice');
+  assert.ok(buttons(w.last()).some((b) => b.text === 'All injuries' && b.callback_data === 'inj'));
+});
+
 // ---------- Saving ----------
 
 test('practice mode is the default and never posts to FPL or logs in', () => {
@@ -588,6 +703,11 @@ test('setup registers one trigger and a secret webhook, and can be repeated', ()
   assert.equal(w.triggers[0].minutes, 15);
   assert.equal(w.sent.filter((m) => m.method === 'setWebhook').at(-1).url, first.url);
   assert.match(w.last().text, /ready/);
+});
+
+test('setup is the first function in the file, where the Run menu starts', () => {
+  const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
+  assert.equal(/^function (\w+[^_\W])\(/m.exec(code)[1], 'setup');
 });
 
 test('setup explains what is missing', () => {

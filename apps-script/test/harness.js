@@ -23,7 +23,7 @@ function formatDate(date, tz, pattern) {
 }
 
 /** `fetch(url, options)` returns { code, text } or throws. `props` seeds Script Properties. */
-function createBot({ fetch, props = {}, now, serviceUrl = null }) {
+function createBot({ fetch, props = {}, now }) {
   const store = new Map(Object.entries(props));
   const clock = { now: now === undefined ? null : now };
   const calls = [];
@@ -66,7 +66,6 @@ function createBot({ fetch, props = {}, now, serviceUrl = null }) {
     Utilities: { formatDate, sleep: () => {}, getUuid: () => crypto.randomUUID() },
     HtmlService: { createHtmlOutput: (text) => ({ kind: 'html', text }) },
     ScriptApp: {
-      getService: () => ({ getUrl: () => serviceUrl }),
       getProjectTriggers: () => triggers.slice(),
       deleteTrigger: (t) => triggers.splice(triggers.indexOf(t), 1),
       newTrigger: (fn) => ({ timeBased: () => ({ everyMinutes: (n) => ({ create: () => triggers.push({ getHandlerFunction: () => fn, minutes: n }) }) }) }),

@@ -13,7 +13,7 @@ function telegram_(method, payload) {
 }
 
 const KEYBOARD = {
-  keyboard: [[{ text: 'Team advice' }, { text: 'Injury news' }], [{ text: 'Captain options' }, { text: 'Status' }], [{ text: 'Help' }]],
+  keyboard: [[{ text: 'Team advice' }, { text: 'Captain options' }], [{ text: 'Injury news' }, { text: 'All injuries' }], [{ text: 'Status' }, { text: 'Help' }]],
   resize_keyboard: true,
   is_persistent: true,
   input_field_placeholder: 'Ask me anything about your team',
