@@ -1,0 +1,23 @@
+name: Apps Script tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Code.gs matches its sources
+        run: node apps-script/build.js --check
+      - name: Tests
+        run: node --test apps-script/test/*.test.js
